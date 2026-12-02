@@ -60,3 +60,82 @@
 	height: 6px;
 	border-radius: 3px;
 }
+
+/* Line strip ("Суцільна смуга") */
+.widget-power-line {
+	margin-top: 4px;
+}
+
+.widget-power-line-caret-row {
+	height: 6px;
+	margin-bottom: 2px;
+}
+
+.widget-power-caret {
+	width: 10px;
+	height: 6px;
+}
+
+.widget-power-line-track {
+	height: 10px;
+}
+
+.widget-power-line-base {
+	border-radius: 5px;
+}
+
+.widget-power-line-cut {
+	border-radius: 4px;
+}
+
+.widget-power-line-labels {
+	margin-top: 3px;
+}
+
+/* Wide cards: outage list on the right */
+.widget-power-columns {
+	spacing: 20px;
+}
+
+.widget-power-main {
+	width: 190px;
+}
+
+.widget-power-side {
+	spacing: 2px;
+}
+
+.widget-power-list-title {
+	font-size: 13px;
+	font-weight: 700;
+	margin-bottom: 4px;
+}
+
+.widget-power-list {
+	spacing: 2px;
+}
+
+.widget-power-list-row {
+	spacing: 8px;
+	padding: 3px 7px;
+	border-radius: 8px;
+}
+
+.widget-power-list-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 4px;
+}
+
+.widget-power-list-range {
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.widget-power-list-note {
+	font-size: 12px;
+}
+
+.widget-power-list-total {
+	font-size: 11px;
+}

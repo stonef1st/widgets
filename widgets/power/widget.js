@@ -62,6 +62,10 @@ let lastFlip = 0;
 const PANEL_AHEAD_MINUTES = 120;
 const PANEL_SOON_MINUTES = 30;
 
+// Cards at least this wide (medium, large) list the day's outages on the right.
+const WIDE_MIN_WIDTH = 400;
+const LIST_MAX_ROWS = 6;
+
 function formatTime(date) {
 	return date.toLocaleTimeString(intlLocale(), {hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Kyiv'});
 };
@@ -595,9 +599,268 @@ function buildScale(createLabel, theme) {
 	return scale;
 };
 
-function build(body, {createLabel, theme: baseTheme, settings, setDanger, widget}) {
+// Runs of equal slots: [{state, from, to}], `to` exclusive.
+function slotRuns(slots) {
+	const runs = [];
+
+	slots.forEach((slotState, slot) => {
+		const last = runs.at(-1);
+
+		if (last?.state === slotState) {
+			last.to = slot + 1;
+		} else {
+			runs.push({state: slotState, from: slot, to: slot + 1});
+		};
+	});
+
+	return runs;
+};
+
+function duration(minutes) {
+	const hours = Math.floor(minutes / 60);
+	const rest = minutes % 60;
+
+	if (hours && rest) {
+		return format(_('%s h %s min'), hours, rest);
+	};
+
+	return hours ? format(_('%s h'), hours) : format(_('%s min'), rest);
+};
+
+function hexToRgb(hex) {
+	const value = parseInt(String(hex).replace('#', ''), 16);
+
+	return Number.isFinite(value)
+		? [(value >> 16 & 255) / 255, (value >> 8 & 255) / 255, (value & 255) / 255]
+		: [1, 1, 1];
+};
+
+// Children with `_at` (0–1) are centered on that point and kept inside the
+// box; children with `_from`/`_to` span that part of the width, `_inset`
+// pixels shorter at the top and at the bottom.
+const FractionLayout = GObject.registerClass(
+	class FractionLayout extends Clutter.LayoutManager {
+		vfunc_get_preferred_width(_container, _forHeight) {
+			return [0, 0];
+		}
+
+		vfunc_get_preferred_height(container, _forWidth) {
+			let natural = 0;
+
+			for (const child of container) {
+				natural = Math.max(natural, child.get_preferred_height(-1)[1]);
+			};
+
+			return [natural, natural];
+		}
+
+		vfunc_allocate(container, box) {
+			const width = box.get_width();
+			const height = box.get_height();
+
+			for (const child of container) {
+				const childBox = new Clutter.ActorBox();
+
+				if (child._at !== undefined) {
+					const [, childWidth] = child.get_preferred_width(-1);
+					const [, childHeight] = child.get_preferred_height(childWidth);
+					const x = Math.min(Math.max(child._at * width - childWidth / 2, 0), width - childWidth);
+
+					childBox.set_origin(Math.round(box.x1 + x), box.y1);
+					childBox.set_size(childWidth, Math.min(childHeight, height));
+				} else {
+					const inset = child._inset ?? 0;
+					const x1 = Math.round(child._from * width);
+					const x2 = Math.round(child._to * width);
+
+					childBox.set_origin(box.x1 + x1, box.y1 + inset);
+					childBox.set_size(Math.max(0, x2 - x1), Math.max(0, height - inset * 2));
+				};
+
+				child.allocate(childBox);
+			};
+		}
+	});
+
+// Downward triangle over the current time on the line strip.
+const Caret = GObject.registerClass(
+	class Caret extends St.DrawingArea {
+		_init(color) {
+			super._init({style_class: 'widget-power-caret'});
+			this._color = hexToRgb(color);
+		};
+
+		vfunc_repaint() {
+			const cr = this.get_context();
+			const [width, height] = this.get_surface_size();
+
+			cr.moveTo(0, 0);
+			cr.lineTo(width, 0);
+			cr.lineTo(width / 2, height);
+			cr.closePath();
+			cr.setSourceRGBA(...this._color, 1);
+			cr.fill();
+			cr.$dispose();
+		};
+	});
+
+// The day as one bar: outages are cut into it as pills, a caret marks the
+// current time (`now`, 0–1, or null) and the labels sit at the real start
+// and end of each outage instead of a fixed 0/6/12/18 scale.
+function buildLine(slots, now, theme, createLabel) {
+	const line = new St.BoxLayout({
+		style_class: 'widget-power-line',
+		orientation: Clutter.Orientation.VERTICAL,
+		x_expand: true,
+	});
+	const row = styleClass => new St.Widget({style_class: styleClass, layout_manager: new FractionLayout(), x_expand: true});
+	const caretRow = row('widget-power-line-caret-row');
+	const track = row('widget-power-line-track');
+	const labels = row('widget-power-line-labels');
+	const hasPower = slots.includes('on');
+	const base = new St.Widget({
+		style_class: 'widget-power-line-base',
+		style: `background-color: ${hasPower ? SLOT_COLORS.on : theme.track};`,
+	});
+
+	base._from = 0;
+	base._to = 1;
+	track.add_child(base);
+
+	const marks = [];
+
+	for (const run of slotRuns(slots)) {
+		if (run.state === 'on' || (run.state === 'unknown' && !hasPower)) {
+			continue;
+		};
+
+		const pill = new St.Widget({
+			style_class: 'widget-power-line-cut',
+			style: `background-color: ${SLOT_COLORS[run.state] ?? theme.track};`,
+		});
+
+		pill._from = run.from / SLOTS_PER_DAY;
+		pill._to = run.to / SLOTS_PER_DAY;
+		pill._inset = 1;
+		track.add_child(pill);
+
+		if (run.state !== 'unknown') {
+			marks.push(run.from, run.to);
+		};
+	};
+
+	// Whole hours as "08", half hours as "12:30". A label too close to the
+	// previous one would overlap it and is left out.
+	let last = null;
+
+	for (const slot of marks) {
+		const text = slot % 2 ? slotClock(slot) : slotClock(slot).slice(0, 2);
+		const minGap = text.length > 2 || last?.text.length > 2 ? 0.14 : 0.08;
+
+		if (last && slot / SLOTS_PER_DAY - last.at < minGap) {
+			continue;
+		};
+
+		const label = createLabel(text, 'widget-power-scale-label', `color: ${theme.muted};`);
+
+		label.x_expand = false;
+		label._at = slot / SLOTS_PER_DAY;
+		labels.add_child(label);
+		last = {at: label._at, text};
+	};
+
+	if (now !== null) {
+		const caret = new Caret(theme.text);
+
+		caret._at = now;
+		caretRow.add_child(caret);
+	};
+
+	line.add_child(caretRow);
+	line.add_child(track);
+	line.add_child(labels);
+	return line;
+};
+
+function buildDayStrip(slots, nowMinute, theme, createLabel, stripStyle) {
+	if (stripStyle === 'line') {
+		return [buildLine(slots, nowMinute === null ? null : nowMinute / (24 * 60), theme, createLabel)];
+	};
+
+	return [buildStrip(slots, nowMinute === null ? -1 : Math.floor(nowMinute / 30), theme), buildScale(createLabel, theme)];
+};
+
+// Medium and large cards: the day's outages as rows beside the main part.
+// `nowMinute` is null for tomorrow.
+function buildOutageList(container, title, slots, nowMinute, theme, createLabel) {
+	container.add_child(createLabel(title, 'widget-power-list-title', `color: ${theme.text};`));
+
+	if (!slots) {
+		container.add_child(createLabel(_('No schedule'), 'widget-power-detail', `color: ${theme.muted};`));
+		return;
+	};
+
+	const outages = slotRuns(slots).filter(run => !['on', 'unknown'].includes(run.state));
+	const nowSlot = nowMinute === null ? -1 : Math.floor(nowMinute / 30);
+
+	if (outages.length === 0) {
+		container.add_child(createLabel(_('No outages'), 'widget-power-detail', `color: ${theme.muted};`));
+		return;
+	};
+
+	const list = new St.BoxLayout({
+		style_class: 'widget-power-list',
+		orientation: Clutter.Orientation.VERTICAL,
+		x_expand: true,
+	});
+
+	for (const run of outages.slice(0, LIST_MAX_ROWS)) {
+		const past = nowSlot >= 0 && run.to <= nowSlot;
+		const running = nowSlot >= 0 && run.from <= nowSlot && nowSlot < run.to;
+		const row = new St.BoxLayout({
+			style_class: 'widget-power-list-row',
+			style: running ? `background-color: ${theme.track};` : '',
+			opacity: past ? 110 : 255,
+			x_expand: true,
+		});
+		const dot = new St.Widget({
+			style_class: 'widget-power-list-dot',
+			// A red dot would vanish on the red card.
+			style: `background-color: ${run.state === 'off' && theme.danger ? theme.text : SLOT_COLORS[run.state] ?? theme.muted};`,
+			y_align: Clutter.ActorAlign.CENTER,
+		});
+		const range = createLabel(`${slotClock(run.from)}–${slotClock(run.to)}${run.state === 'maybe' ? '?' : ''}`, 'widget-power-list-range', `color: ${theme.text};`);
+		const note = createLabel(running
+			? format(_('%s left'), duration(run.to * 30 - nowMinute))
+			: duration((run.to - run.from) * 30), 'widget-power-list-note', `color: ${theme.muted};`);
+
+		range.y_align = Clutter.ActorAlign.CENTER;
+		note.y_align = Clutter.ActorAlign.CENTER;
+		note.x_expand = false;
+		row.add_child(dot);
+		row.add_child(range);
+		row.add_child(note);
+		list.add_child(row);
+	};
+
+	container.add_child(list);
+
+	if (outages.length > LIST_MAX_ROWS) {
+		container.add_child(createLabel(format(_('+%s more'), outages.length - LIST_MAX_ROWS), 'widget-power-list-note', `color: ${theme.muted};`));
+	};
+
+	const offMinutes = outages
+		.filter(run => run.state !== 'maybe')
+		.reduce((sum, run) => sum + (run.to - run.from) * 30, 0);
+
+	container.add_child(new St.Widget({y_expand: true}));
+	container.add_child(createLabel(format(_('Without power: %s'), duration(offMinutes)), 'widget-power-list-total', `color: ${theme.muted};`));
+};
+
+function build(body, {createLabel, theme: baseTheme, settings, setDanger, widget, sizeForWidget}) {
 	const provider = settings?.get_string('outage-provider') ?? '';
 	const group = settings?.get_string('outage-group') ?? '';
+	const stripStyle = settings?.get_string('power-strip-style') ?? 'bars';
 	const header = new St.BoxLayout({style_class: 'widget-power-header'});
 	const data = state.provider === provider ? state.data : null;
 	const status = provider && group && data ? scheduleStatus(data, group) : null;
@@ -606,7 +869,7 @@ function build(body, {createLabel, theme: baseTheme, settings, setDanger, widget
 	// Red card only while the power is surely off: not for 'maybe', not ahead of time.
 	const danger = Boolean(provider && group && data && (active || status?.current === 'off'));
 	const theme = danger
-		? {...baseTheme, text: '#ffffff', muted: 'rgba(255, 255, 255, 0.82)', track: 'rgba(255, 255, 255, 0.18)'}
+		? {...baseTheme, text: '#ffffff', muted: 'rgba(255, 255, 255, 0.82)', track: 'rgba(255, 255, 255, 0.18)', danger: true}
 		: baseTheme;
 	const iconState = active?.kind ?? status?.current;
 	const icon = new St.Icon({
@@ -624,24 +887,43 @@ function build(body, {createLabel, theme: baseTheme, settings, setDanger, widget
 	headerLabel.y_align = Clutter.ActorAlign.CENTER;
 	header.add_child(icon);
 	header.add_child(headerLabel);
-	body.add_child(header);
-	body.add_child(new St.Widget({y_expand: true}));
+
+	// Wide cards keep the small layout on the left and list outages on the right.
+	const wide = widget && sizeForWidget ? sizeForWidget(widget)[0] >= WIDE_MIN_WIDTH : false;
+	let main = body;
+	let side = null;
+
+	if (wide) {
+		const columns = new St.BoxLayout({style_class: 'widget-power-columns', x_expand: true, y_expand: true});
+
+		// x_expand: false stops the labels' x_expand from widening the column.
+		main = new St.BoxLayout({style_class: 'widget-power-main', orientation: Clutter.Orientation.VERTICAL, x_expand: false, y_expand: true});
+		side = new St.BoxLayout({style_class: 'widget-power-side', orientation: Clutter.Orientation.VERTICAL, x_expand: true, y_expand: true});
+		columns.add_child(main);
+		columns.add_child(side);
+		body.add_child(columns);
+	};
+
+	main.add_child(header);
+	main.add_child(new St.Widget({y_expand: true}));
 
 	pageCounts.set(widget?.id, 1);
 
 	if (!provider || !group) {
-		body.add_child(createLabel(_('Choose your group'), 'widget-power-title', `color: ${theme.text};`));
-		body.add_child(createLabel(_('Open extension settings'), 'widget-power-detail', `color: ${theme.muted};`));
+		main.add_child(createLabel(_('Choose your group'), 'widget-power-title', `color: ${theme.text};`));
+		main.add_child(createLabel(_('Open extension settings'), 'widget-power-detail', `color: ${theme.muted};`));
 		return;
 	};
 
 	if (!data) {
-		body.add_child(createLabel(state.error ? _('No data') : _('Loading…'), 'widget-power-title', `color: ${theme.text};`));
-		body.add_child(createLabel(providerName(provider), 'widget-power-detail', `color: ${theme.muted};`));
+		main.add_child(createLabel(state.error ? _('No data') : _('Loading…'), 'widget-power-title', `color: ${theme.text};`));
+		main.add_child(createLabel(providerName(provider), 'widget-power-detail', `color: ${theme.muted};`));
 		return;
 	};
 
-	const todayUnix = midnightUnix(kyivNow());
+	const now = kyivNow();
+	const nowMinute = now.get_hour() * 60 + now.get_minute();
+	const todayUnix = midnightUnix(now);
 	const todayEnd = (todayUnix + 24 * 3600) * 1000;
 	const eventsToday = events.filter(event => event.start.getTime() < todayEnd);
 	const pageCount = status.tomorrow ? 2 : 1;
@@ -651,41 +933,54 @@ function build(body, {createLabel, theme: baseTheme, settings, setDanger, widget
 
 	if (page === 1) {
 		const tomorrowUnix = todayUnix + 24 * 3600;
+		const tomorrow = withEvents(status.tomorrow, events, tomorrowUnix);
 
-		body.add_child(createLabel(_('Tomorrow'), 'widget-power-title', `color: ${theme.text};`));
-		body.add_child(createLabel(outageRanges(status.tomorrow), 'widget-power-detail', `color: ${theme.muted};`));
-		body.add_child(buildStrip(withEvents(status.tomorrow, events, tomorrowUnix), -1, theme));
-		body.add_child(buildScale(createLabel, theme));
-		body.add_child(buildPageDots(page, pageCount, theme));
+		main.add_child(createLabel(_('Tomorrow'), 'widget-power-title', `color: ${theme.text};`));
+		main.add_child(createLabel(outageRanges(status.tomorrow), 'widget-power-detail', `color: ${theme.muted};`));
+		for (const actor of buildDayStrip(tomorrow, null, theme, createLabel, stripStyle)) {
+			main.add_child(actor);
+		};
+		main.add_child(buildPageDots(page, pageCount, theme));
+
+		if (side) {
+			buildOutageList(side, _('Tomorrow'), tomorrow, null, theme, createLabel);
+		};
 		return;
 	};
 
 	if (active) {
-		body.add_child(createLabel(statusTitle('off'), 'widget-power-title', `color: ${theme.text};`));
-		body.add_child(createLabel(active.endKnown
+		main.add_child(createLabel(statusTitle('off'), 'widget-power-title', `color: ${theme.text};`));
+		main.add_child(createLabel(active.endKnown
 			? format(_('%s until %s'), kindLabel(active), formatTime(active.end))
 			: kindLabel(active), 'widget-power-detail', `color: ${theme.muted};`));
 	} else if (status.today) {
-		body.add_child(createLabel(statusTitle(status.current), 'widget-power-title', `color: ${theme.text};`));
-		body.add_child(createLabel(nextLabel(status), 'widget-power-detail', `color: ${theme.muted};`));
+		main.add_child(createLabel(statusTitle(status.current), 'widget-power-title', `color: ${theme.text};`));
+		main.add_child(createLabel(nextLabel(status), 'widget-power-detail', `color: ${theme.muted};`));
 	} else {
-		body.add_child(createLabel(_('No schedule today'), 'widget-power-title', `color: ${theme.text};`));
+		main.add_child(createLabel(_('No schedule today'), 'widget-power-title', `color: ${theme.text};`));
 		if (status.updated) {
-			body.add_child(createLabel(format(_('Last schedule: %s'), status.updated), 'widget-power-detail', `color: ${theme.muted};`));
+			main.add_child(createLabel(format(_('Last schedule: %s'), status.updated), 'widget-power-detail', `color: ${theme.muted};`));
 		};
 	};
 
 	if (upcoming) {
-		body.add_child(createLabel(eventLabel(upcoming), 'widget-power-detail', `color: ${SLOT_COLORS[upcoming.kind]};`));
+		main.add_child(createLabel(eventLabel(upcoming), 'widget-power-detail', `color: ${SLOT_COLORS[upcoming.kind]};`));
 	};
 
-	if (status.today || eventsToday.length > 0) {
-		body.add_child(buildStrip(withEvents(status.today, eventsToday, todayUnix), status.slot, theme));
-		body.add_child(buildScale(createLabel, theme));
+	const today = status.today || eventsToday.length > 0 ? withEvents(status.today, eventsToday, todayUnix) : null;
+
+	if (today) {
+		for (const actor of buildDayStrip(today, nowMinute, theme, createLabel, stripStyle)) {
+			main.add_child(actor);
+		};
 	};
 
 	if (pageCount > 1) {
-		body.add_child(buildPageDots(page, pageCount, theme));
+		main.add_child(buildPageDots(page, pageCount, theme));
+	};
+
+	if (side) {
+		buildOutageList(side, _('Today'), today, nowMinute, theme, createLabel);
 	};
 };
 

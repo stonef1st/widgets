@@ -468,3 +468,27 @@ msgstr "Світло"
 
 msgid "WAV or Ogg Vorbis (not MP3, FLAC or Opus). Plays up to %s s and repeats until the notification is closed."
 msgstr "WAV або Ogg Vorbis (не MP3, FLAC чи Opus). Звучить до %s с і повторюється, поки сповіщення не закриють."
+
+msgid "Strip style"
+msgstr "Вигляд графіка"
+
+msgid "Bars"
+msgstr "Палички"
+
+msgid "Continuous line"
+msgstr "Суцільна смуга"
+
+msgid "%s h"
+msgstr "%s год"
+
+msgid "%s left"
+msgstr "ще %s"
+
+msgid "Without power: %s"
+msgstr "Без світла: %s"
+
+msgid "No outages"
+msgstr "Відключень немає"
+
+msgid "No schedule"
+msgstr "Графіка немає"

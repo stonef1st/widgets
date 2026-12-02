@@ -450,6 +450,13 @@ export default class WidgetsPreferences extends ExtensionPreferences {
 			settings,
 			key: 'outage-group',
 		}));
+		group.add(stringComboRow({
+			title: _('Strip style'),
+			values: ['bars', 'line'],
+			labels: [_('Bars'), _('Continuous line')],
+			settings,
+			key: 'power-strip-style',
+		}));
 		this._addPanelRows(group, settings, 'panel-power', _('Only before and during an outage'));
 
 		return group;
