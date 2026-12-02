@@ -17,6 +17,8 @@ export const defaultSize = 'small';
 export const optional = true;
 
 const FETCH_SECONDS = 10 * 60;
+// After a failed fetch (no network right after resume, say) instead of a full FETCH_SECONDS.
+const RETRY_SECONDS = 30;
 const RENDER_SECONDS = 60;
 const SLOT_COLORS = {
 	on: '#33d17a',
@@ -35,6 +37,7 @@ const state = {
 	cancellable: null,
 	fetchId: 0,
 	renderId: 0,
+	retryId: 0,
 	fetching: false,
 	provider: null,
 	data: null,
@@ -177,6 +180,15 @@ async function fetchData() {
 		state.fetching = false;
 	};
 
+	// Stale data from before midnight would show "No schedule today" until the next full cycle.
+	if (state.error && state.fetchId && !state.retryId) {
+		state.retryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, RETRY_SECONDS, () => {
+			state.retryId = 0;
+			fetchData();
+			return GLib.SOURCE_REMOVE;
+		});
+	};
+
 	rerender();
 };
 
@@ -270,7 +282,7 @@ function start(settings) {
 };
 
 function stop() {
-	for (const key of ['fetchId', 'renderId']) {
+	for (const key of ['fetchId', 'renderId', 'retryId']) {
 		if (state[key]) {
 			GLib.source_remove(state[key]);
 			state[key] = 0;
