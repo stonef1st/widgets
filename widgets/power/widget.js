@@ -585,18 +585,93 @@ function buildStrip(slots, currentSlot, theme) {
 	return strip;
 };
 
-function buildScale(createLabel, theme) {
+// Places each label under the start or end of its slot: between two hour
+// bars for a whole hour, mid-bar for a half hour. Kept inside the strip.
+const OutageScaleLayout = GObject.registerClass(
+	class OutageScaleLayout extends HourStripLayout {
+		vfunc_allocate(container, box) {
+			const {bar, gap, offset} = stripGeometry(Math.floor(box.get_width()));
+			const step = bar + gap;
+			const end = offset + step * HOURS_PER_DAY - gap;
+
+			for (const child of container) {
+				const hour = Math.floor(child._slot / 2);
+				const [, width] = child.get_preferred_width(-1);
+				const [, height] = child.get_preferred_height(width);
+				const center = child._slot % 2 ? offset + hour * step + bar / 2 : offset + hour * step - gap / 2;
+				const x = Math.min(Math.max(center - width / 2, offset), end - width);
+				const childBox = new Clutter.ActorBox();
+
+				childBox.set_origin(Math.round(box.x1 + x), box.y1);
+				childBox.set_size(width, height);
+				child.allocate(childBox);
+			};
+		}
+	});
+
+// Under the bars: the start and end of each outage, or the plain 0/6/12/18/24
+// scale on a day without outages.
+function buildScale(createLabel, theme, slots = null) {
+	const marks = slots ? outageMarks(slots) : [];
 	const scale = new St.Widget({
 		style_class: 'widget-power-scale',
-		layout_manager: new HourScaleLayout(),
+		layout_manager: marks.length > 0 ? new OutageScaleLayout() : new HourScaleLayout(),
 		x_expand: true,
 	});
 
-	for (const hour of SCALE_HOURS) {
-		scale.add_child(createLabel(String(hour), 'widget-power-scale-label', `color: ${theme.muted};`));
+	if (marks.length === 0) {
+		for (const hour of SCALE_HOURS) {
+			scale.add_child(createLabel(String(hour), 'widget-power-scale-label', `color: ${theme.muted};`));
+		};
+
+		return scale;
+	};
+
+	for (const {slot, text} of marks) {
+		const label = createLabel(text, 'widget-power-scale-label', `color: ${theme.muted};`);
+
+		label.x_expand = false;
+		label._slot = slot;
+		scale.add_child(label);
 	};
 
 	return scale;
+};
+
+// Start and end of each outage as scale labels: whole hours as "08", half
+// hours as "12:30". Labels that would overlap are left out: starts go
+// first, longer outages before shorter ones, and an end shows only next to
+// its own start. [{slot, text}] by slot.
+function outageMarks(slots) {
+	const outages = slotRuns(slots)
+		.filter(run => run.state !== 'on' && run.state !== 'unknown')
+		.sort((a, b) => (b.to - b.from) - (a.to - a.from));
+	const label = slot => slot % 2 ? slotClock(slot) : slotClock(slot).slice(0, 2);
+	const clear = (a, b) => Math.abs(a.slot - b.slot) / SLOTS_PER_DAY >= (a.text.length > 2 || b.text.length > 2 ? 0.14 : 0.08);
+	const marks = [];
+	const shown = new Set();
+	const place = mark => {
+		if (marks.every(other => clear(mark, other))) {
+			marks.push(mark);
+			return true;
+		};
+
+		return false;
+	};
+
+	for (const run of outages) {
+		if (place({slot: run.from, text: label(run.from)})) {
+			shown.add(run);
+		};
+	};
+
+	for (const run of outages) {
+		if (shown.has(run)) {
+			place({slot: run.to, text: label(run.to)});
+		};
+	};
+
+	return marks.sort((a, b) => a.slot - b.slot);
 };
 
 // Runs of equal slots: [{state, from, to}], `to` exclusive.
@@ -727,8 +802,6 @@ function buildLine(slots, now, theme, createLabel) {
 	base._to = 1;
 	track.add_child(base);
 
-	const marks = [];
-
 	for (const run of slotRuns(slots)) {
 		if (run.state === 'on' || (run.state === 'unknown' && !hasPower)) {
 			continue;
@@ -743,30 +816,14 @@ function buildLine(slots, now, theme, createLabel) {
 		pill._to = run.to / SLOTS_PER_DAY;
 		pill._inset = 1;
 		track.add_child(pill);
-
-		if (run.state !== 'unknown') {
-			marks.push(run.from, run.to);
-		};
 	};
 
-	// Whole hours as "08", half hours as "12:30". A label too close to the
-	// previous one would overlap it and is left out.
-	let last = null;
-
-	for (const slot of marks) {
-		const text = slot % 2 ? slotClock(slot) : slotClock(slot).slice(0, 2);
-		const minGap = text.length > 2 || last?.text.length > 2 ? 0.14 : 0.08;
-
-		if (last && slot / SLOTS_PER_DAY - last.at < minGap) {
-			continue;
-		};
-
+	for (const {slot, text} of outageMarks(slots)) {
 		const label = createLabel(text, 'widget-power-scale-label', `color: ${theme.muted};`);
 
 		label.x_expand = false;
 		label._at = slot / SLOTS_PER_DAY;
 		labels.add_child(label);
-		last = {at: label._at, text};
 	};
 
 	if (now !== null) {
@@ -787,7 +844,7 @@ function buildDayStrip(slots, nowMinute, theme, createLabel, stripStyle) {
 		return [buildLine(slots, nowMinute === null ? null : nowMinute / (24 * 60), theme, createLabel)];
 	};
 
-	return [buildStrip(slots, nowMinute === null ? -1 : Math.floor(nowMinute / 30), theme), buildScale(createLabel, theme)];
+	return [buildStrip(slots, nowMinute === null ? -1 : Math.floor(nowMinute / 30), theme), buildScale(createLabel, theme, slots)];
 };
 
 // Medium and large cards: the day's outages as rows beside the main part.
